@@ -1,35 +1,47 @@
 """Intake for raw manifest lines.
 
-The collector that hands these lines over already drops most of the junk
-upstream, so intake stays forgiving: a line that splits into six segments is
-kept, and a number that does not parse becomes zero rather than costing the
-whole item.  Downstream stages assume the six documented segments are present.
+Intake is strict: a line is kept only when it splits into the six documented
+segments and every segment passes its own check (fetch spelling, kind, digit
+shape and range).  Anything else is dropped and counted under exactly one
+reason code, so the reason tallies always add up to the rejected count.
 
-Each line is charged one unit for the split plus two units for the segments, so
-a normal line costs three units.
+Each line is charged one unit, kept or dropped.
 """
 
 from __future__ import annotations
+
+import re
 
 from . import Meter
 
 CLASSES = ('probe', 'page', 'asset')
 
+GAP_MIN, GAP_MAX = 100, 60000
+BURST_MIN, BURST_MAX = 1, 30
+WAIT_MIN, WAIT_MAX = 0, 60000
+AGE_MIN, AGE_MAX = 0, 2592000
+
+_FETCH = re.compile(r"[a-z][a-z0-9_-]{1,15}\Z")
+_DIGITS = re.compile(r"[0-9]{1,7}\Z")
+
 
 def clean_class(kind):
     """Normalise a kind spelling for display."""
-    return kind.strip()
+    return kind.lower()
 
 
 def _bump(reasons, code):
     reasons[code] = reasons.get(code, 0) + 1
 
 
-def _number(text):
-    try:
-        return int(text)
-    except ValueError:
-        return 0
+def _number(text, low, high):
+    """Return the value of a digit field, or ``None`` when it is unusable."""
+    if not _DIGITS.match(text):
+        return None
+    value = int(text)
+    if not (low <= value <= high):
+        return None
+    return value
 
 
 def parse_lines(lines, meter=None):
@@ -47,17 +59,39 @@ def parse_lines(lines, meter=None):
         if len(parts) != 6:
             _bump(reasons, "bad_fields")
             continue
-        meter.charge(2)
         fetch, name, gap_text, burst_text, wait_text, age_text = parts
+        if not _FETCH.match(fetch):
+            _bump(reasons, "bad_fetch")
+            continue
+        klass = clean_class(name)
+        if klass not in CLASSES:
+            _bump(reasons, "bad_class")
+            continue
+        gap = _number(gap_text, GAP_MIN, GAP_MAX)
+        if gap is None:
+            _bump(reasons, "bad_gap")
+            continue
+        burst = _number(burst_text, BURST_MIN, BURST_MAX)
+        if burst is None:
+            _bump(reasons, "bad_burst")
+            continue
+        wait = _number(wait_text, WAIT_MIN, WAIT_MAX)
+        if wait is None:
+            _bump(reasons, "bad_wait")
+            continue
+        age = _number(age_text, AGE_MIN, AGE_MAX)
+        if age is None:
+            _bump(reasons, "bad_age")
+            continue
         records.append(
             {
                 "id": len(records),
                 "fetch": fetch,
-                "class": clean_class(name),
-                "gap": _number(gap_text),
-                "burst": _number(burst_text),
-                "wait": _number(wait_text),
-                "age": _number(age_text),
+                "class": klass,
+                "gap": gap,
+                "burst": burst,
+                "wait": wait,
+                "age": age,
             }
         )
     return records, reasons

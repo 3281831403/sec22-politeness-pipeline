@@ -1,20 +1,26 @@
 """Filing and scoring for fetches.
 
-Every accepted item is filed under each target gate, so a request can
-walk a short list instead of the whole table.  The score is a plain estimate of
-how well the item survives the target.
+An item is filed under a target gate only when the gate can hold it (the
+item's gap and burst fit the gate's allowance), so a request walks a short
+list instead of the whole table.  Each posting list is kept sorted best
+first — by falling score, then fetch name — so a request reads it straight
+off the top.
 
-Serialisation writes the whole structure out as JSON with one space of
-indentation: easy to inspect by hand, which matters while the table is still
-moving.
+The score is a plain estimate of how well the item survives the target,
+clamped to the documented 0..1000 range.
 
-One unit is charged per item and target placement.
+Serialisation writes a canonical, compressed payload: records are sorted by
+content before encoding, so the same batch lands as the same bytes no matter
+what order the lines arrived in.  Postings are rebuilt on load rather than
+stored.
+
+One unit is charged per item filed.
 """
 
 from __future__ import annotations
 
 import json
-import time
+import zlib
 
 from . import Meter
 
@@ -32,17 +38,24 @@ SCORE_MAX = 1000
 
 _MAGIC = "POL1"
 
+_RECORD_SORT_KEY = ("fetch", "class", "gap", "burst", "wait", "age")
+
 
 def score_of(record, tgt):
-    """Predicted score for one item at one target."""
-    return round((300 + 10 * (record["gap"] - tgt["gap"]) / 100
+    """Predicted score for one item at one target, clamped to 0..1000."""
+    score = (300 + 10 * (record["gap"] - tgt["gap"]) // 1000
         + 4 * (tgt["burst"] - record["burst"])
-        + record["wait"] // 1000 - record["age"] // 36000), 3)
+        + record["wait"] // 1000 - record["age"] // 36000)
+    if score < 0:
+        return 0
+    if score > SCORE_MAX:
+        return SCORE_MAX
+    return int(score)
 
 
 def feeds(record, tgt):
     """True when the item can be handled at all."""
-    return True
+    return record["gap"] >= tgt["gap"] and record["burst"] <= tgt["burst"]
 
 
 def _structure(records, postings):
@@ -55,31 +68,62 @@ def _structure(records, postings):
 
 
 def build(records, meter=None):
-    """File every item under every target; one unit per placement."""
+    """File every item under the gates that can hold it; one unit per item."""
     meter = meter if meter is not None else Meter()
+    by_id = {}
     postings = {tgt["name"]: [] for tgt in GATES}
     for record in records:
+        meter.charge(1)
+        by_id[record["id"]] = record
         for tgt in GATES:
-            meter.charge(1)
-            postings[tgt["name"]].append(record["id"])
+            if feeds(record, tgt):
+                postings[tgt["name"]].append(record["id"])
+    for tgt in GATES:
+        name = tgt["name"]
+        postings[name].sort(
+            key=lambda rid: (-score_of(by_id[rid], tgt), by_id[rid]["fetch"])
+        )
     return _structure(records, postings)
+
+
+def _canonical_records(records):
+    rows = sorted(records, key=lambda r: tuple(r[key] for key in _RECORD_SORT_KEY))
+    return [
+        [r["fetch"], r["class"], r["gap"], r["burst"], r["wait"], r["age"]]
+        for r in rows
+    ]
 
 
 def serialize(index):
     """Write the index out as bytes."""
     payload = {
         "magic": _MAGIC,
-        "written_at": round(time.time(), 6),
-        "records": index["records"],
-        "postings": index["postings"],
+        "records": _canonical_records(index["records"]),
     }
-    return json.dumps(payload, indent=1).encode("utf-8")
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return zlib.compress(raw, 9)
 
 
 def deserialize(data):
     """Rebuild an index from :func:`serialize` output."""
-    payload = json.loads(data.decode("utf-8"))
-    if payload.get("magic") != _MAGIC:
+    try:
+        payload = json.loads(zlib.decompress(data).decode("utf-8"))
+    except Exception:
         raise ValueError("unknown index payload")
-    postings = {name: list(ids) for name, ids in payload["postings"].items()}
-    return _structure(payload["records"], postings)
+    if not isinstance(payload, dict) or payload.get("magic") != _MAGIC:
+        raise ValueError("unknown index payload")
+    records = []
+    for position, row in enumerate(payload["records"]):
+        fetch, klass, gap, burst, wait, age = row
+        records.append(
+            {
+                "id": position,
+                "fetch": fetch,
+                "class": klass,
+                "gap": gap,
+                "burst": burst,
+                "wait": wait,
+                "age": age,
+            }
+        )
+    return build(records)
